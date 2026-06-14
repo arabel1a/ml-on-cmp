@@ -6,6 +6,8 @@ Since Etherium switched to PoS algorithm, they are nearly useless in mining -- e
 
 These devices will not work out of the box for any ML application (see details below). This post summarises my current findings oh when thy **can be applied** and how to achieve that.
 
+Microbenchmarking code can be found [here](https://github.com/arabel1a/gpu-micro-bench). Llamacpp for is in progress.
+
 #  TL;DR: 
 
 What is known up to now:
