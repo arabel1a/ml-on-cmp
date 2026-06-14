@@ -12,16 +12,78 @@ What is known up to now:
 * **Memory subsystem:** throughput/latencies remain completely untouched; L1 cache size is the same per SM as for non-mining GPU, L2 is restricted for CMP90HX to 2560KB(?) from 8MB, 170HX has full 32MB L2 cache. In-block and in-SM concurrency remains untouched.
 * **TensorCores** are slowed down 16x and scheduler is restricted to launch 1 warp per SM, making them completely useless.
 * **Fused Multiply Accumulate (FMA)** is thottled 8x, but can be replaced with FADD+FMUL on CMP170HX. On CMP90HX, any fp32 instructions are throttled 8x.
-* **Dot Product Accumulate (DP4A)** is throttled on both card 16x, but can be replaced with native 4 multiplications, 6 additions, and 6 bit shifts. This means any quantization unpacking will be slow. Howerver, this possibly can be overcomed via packing weigths with 2x sparsity and using unthrottled DP2A.
+* **Dot Product Accumulate (DP4A)** is throttled ~16x on both cards. Since the MMVQ (quantized mat×vec) kernel leans on it heavily, this is the main quantized-decode bottleneck. It can be replaced by **2× PRMT + 2× DP2A** (DP2A is unthrottled) with **no change to the weight memory layout**, which recovers ~2× decode throughput in llama.cpp. See [the DP2A patch](#the-dp2a-patch) below.
 ### What may also work
 * For 90HX, every fp32 accumulate will be slow -> no matmuls at all. I am not sure whether TF32 will work for that (in progress). One possible usage is to use Product Quantisation which effectively replaces matmuls with table lookups.
-# LLamaCpp results for now
-> Note, that they both mining cards still severely underutilize their memory bandwidth, meaning that they are in compute-bound decode. E.g. for 9BQ4 Qwen one may expect 1500GB/s / 4.5GB ~ 300tps on CMP170HX decode and ~200 tps for CMP90HX.
+# llama.cpp results
 
-Qwen3.5-9B Q4
-![](assets/qwen35__B_Q4_0.webp)
-Bonsai-1bit-8B
-![](assets/qwen3_8B_Q1_0_g128.webp)
+> Both mining cards still severely underutilize their memory bandwidth — i.e. decode is compute-bound, not bandwidth-bound. For a 4.5 GB 9B-Q4 model one would expect ~1500 GB/s / 4.5 GB ≈ 330 tps on CMP170HX and ~170 tps on CMP90HX if decode were bandwidth-bound; the throttled DP4A path is what holds it back.
+
+All numbers below are `llama-bench -p512 -n128 -r3`, in tokens/s (`tg128` = decode, `pp512` = prefill).
+**master** = stock `__dp4a`; **add+mul** = the portable `4×mul + 3×add` fallback; **dp2a** = this patch (`2× PRMT + 2× DP2A`).
+
+### CMP 170HX (A100 die, sm_80) — Llama-2-7B-Q4_0
+
+| variant | fmad | pp512 | tg128 | tg vs master |
+|---|---|---|---|---|
+| master  | on  | 599.6 | 61.7  | 1.00x |
+| add+mul | on  | 599.7 | 97.0  | 1.57x |
+| dp2a    | on  | 599.9 | 124.6 | 2.02x |
+| master  | off | 790.3 | 83.0  | 1.34x |
+| add+mul | off | 790.8 | 118.6 | 1.92x |
+| **dp2a** | **off** | **790.7** | **143.6** | **2.33x** |
+
+On the 170HX, `fmad` is throttled but `fmul`/`fadd` are not, so compiling with `--fmad=false` is an extra win for **both** prefill and decode. Best config: **dp2a + `--fmad=false`**.
+
+### CMP 90HX (3080 die, sm_86) — Llama-2-7B-Q4_0
+
+| variant | fmad | pp512 | tg128 | tg vs master |
+|---|---|---|---|---|
+| master  | on  | 374.5 | 57.5  | 1.00x |
+| add+mul | on  | 378.8 | 92.2  | 1.60x |
+| **dp2a** | **on** | **378.8** | **114.3** | **1.99x** |
+| master  | off | 351.1 | 50.3  | 0.88x |
+| add+mul | off | 355.0 | 75.5  | 1.31x |
+| dp2a    | off | 355.1 | 92.8  | 1.62x |
+
+On the 90HX, **all** fp32 is throttled, so `--fmad=false` (which doubles fp32 op count) hurts. Best config: **dp2a + fmad on**.
+
+Note that prefill (`pp512`) barely moves across the three variants: MMQ (prefill) runs on the throttled tensor cores (IMMA), not DP4A, so the patch only helps decode. The only prefill lever here is `--fmad`.
+
+### Generalization across models / quants (tg128, base → dp2a best-per-card)
+
+| model / quant | CMP170HX | CMP90HX |
+|---|---|---|
+| Llama-2-7B Q4_0     | 61.7 → 143.6 (2.33x) | 57.5 → 114.3 (1.99x) |
+| Qwen3-8B Q4_K_M     | 30.7 → 76.6 (2.49x)  | 31.4 → 62.2 (1.98x)  |
+| Qwen3-8B Q6_K       | 34.1 → 64.4 (1.89x)  | 39.6 → 56.4 (1.42x)  |
+| Qwen3-8B IQ4_XS     | 57.1 → 87.4 (1.53x)  | 52.4 → 80.1 (1.53x)  |
+| Llama-3.2-3B Q4_K_M | 66.2 → 146.6 (2.21x) | 67.0 → 120.6 (1.80x) |
+
+All quant families (legacy / K / IQ) funnel through `ggml_cuda_dp4a` in MMVQ, so the patch is universal for quantized decode. FP16 models see no benefit (no DP4A; the FP16 path is already unthrottled).
+
+# The DP2A patch
+
+The decode bottleneck is **DP4A** (`__dp4a`): a single instruction computing a 4-wide int8 dot product with int32 accumulation, `c += A[0]·B[0] + A[1]·B[1] + A[2]·B[2] + A[3]·B[3]`, where `A` and `B` are 4×int8 packed into 32-bit words. It is the workhorse of the MMVQ kernel and is throttled ~16x on the 90HX and ~20x on the 170HX (4.45 / 5.68 ns vs 0.28 ns on a 2080S — see the instruction table below).
+
+The fix uses **DP2A**, which is *not* throttled (0.31 ns). DP2A is asymmetric: it reads `A` as 2×int16 and `B` as 4×int8, and computes either `dp2a.lo`: `c += A[0]·B[0] + A[1]·B[1]`, or `dp2a.hi`: `c += A[0]·B[2] + A[1]·B[3]`. So one DP4A = `dp2a.lo` + `dp2a.hi`, *provided* `A`'s four bytes are first widened to int16. Crucially, only **one** operand needs widening — the weights in `B` stay 4×int8, so **the memory layout and traffic are unchanged**. The widening is two `prmt` (byte-permute with sign replication), also unthrottled:
+
+```c
+// replace one throttled DP4A with 2× PRMT + 2× DP2A (all unthrottled)
+int a_lo, a_hi;
+asm("prmt.b32 %0, %1, 0, 0x9180;" : "=r"(a_lo) : "r"(a));  // {(s16)a0, (s16)a1}
+asm("prmt.b32 %0, %1, 0, 0xB3A2;" : "=r"(a_hi) : "r"(a));  // {(s16)a2, (s16)a3}
+int r = c;
+asm("dp2a.lo.s32.s32 %0, %1, %2, %0;" : "+r"(r) : "r"(a_lo), "r"(b));
+asm("dp2a.hi.s32.s32 %0, %1, %2, %0;" : "+r"(r) : "r"(a_hi), "r"(b));
+return r;
+```
+
+Cost: **4 instructions** (2 PRMT + 2 DP2A) instead of 1, all on unthrottled pipes. At the instruction level that is 4× the count of a healthy DP4A but ~3.5× *faster* than the throttled one (4 × 0.31 ns ≈ 1.25 ns vs 4.45 ns); end-to-end it works out to ~2× decode (tables above). The math is bit-exact integer arithmetic, so model output is identical.
+
+It lives in `ggml_cuda_dp4a` (`ggml/src/ggml-cuda/common.cuh`) behind a `-DDISABLE_DP4A` compile flag, off by default; a similar inline-asm path already exists for AMD cards in the same function.
+
+A portable C version (`add+mul`, the int8 `4×mul + 3×add` fallback) also beats master, but by less — and unreliably: `nvcc` often idiom-recognizes it and folds it straight back into a throttled `__dp4a`. The inline asm is immune to that, which is why the patch uses it.
 
 # Memory subsystem
 
@@ -134,8 +196,8 @@ cg - cache global (L1 cleared, L2 used)
 # Roadmap
 1. Tensor cores microbenchmarking
 2. TF32 arithmetics microbenchmarking
-3. GGUF re-packing into 2x16 bits from 4x8 bits per 32-bit block 
-4. Verify that my current LLamaCPP patcing 
+3. ~~GGUF re-packing into 2×16 bits from 4×8 bits per 32-bit block~~ — not needed: the PRMT widening keeps the original 4×8 layout
+4. ~~Verify my llama.cpp patching~~ — done: DP2A patch, ~2× decode, bit-exact (see above); upstream issue/PR in progress
 5. Maybe patch triton to enforce compilation without fma and dp4a
 6. Product Quantization
 
