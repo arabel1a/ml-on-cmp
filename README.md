@@ -12,11 +12,11 @@ Microbenchmarking code can be found [here](https://github.com/arabel1a/gpu-micro
 
 What is known up to now:
 * **Memory subsystem:** throughput/latencies remain completely untouched; L1 cache size is the same per SM as for non-mining GPU, L2 is restricted for CMP90HX to 2560KB(?) from 8MB, 170HX has full 32MB L2 cache. In-block and in-SM concurrency remains untouched.
-* **TensorCores** are slowed down 16x and scheduler is restricted to launch 1 warp per SM, making them completely useless.
+* **TensorCores** are slowed down ~16x and the scheduler appears restricted to ~1 warp per SM (throughput == latency, no overlap), making them useless for ML. Every `mma.sync` shape/precision (f16, bf16, tf32, int8) is pinned to a single fixed rate — **182 ns/op on 170HX, 285 ns/op on 90HX** — i.e. a hard issue-rate cap, not a per-FLOP slowdown. TF32 matmul is throttled identically to f16, so it is **not** an escape hatch. See [Tensor cores](#tensor-cores).
 * **Fused Multiply Accumulate (FMA)** is thottled 8x, but can be replaced with FADD+FMUL on CMP170HX. On CMP90HX, any fp32 instructions are throttled 8x.
 * **Dot Product Accumulate (DP4A)** is throttled ~16x on both cards. Since the MMVQ (quantized mat×vec) kernel leans on it heavily, this is the main quantized-decode bottleneck. It can be replaced by **2× PRMT + 2× DP2A** (DP2A is unthrottled) with **no change to the weight memory layout**, which recovers ~2× decode throughput in llama.cpp. See [the DP2A patch](#the-dp2a-patch) below.
 ### What may also work
-* For 90HX, every fp32 accumulate will be slow -> no matmuls at all. I am not sure whether TF32 will work for that (in progress). One possible usage is to use Product Quantisation which effectively replaces matmuls with table lookups.
+* For 90HX, every fp32 accumulate will be slow -> no matmuls at all. TF32 is **not** a way out either: TF32 matmul runs on the tensor cores, which are throttled identically to f16 (see [Tensor cores](#tensor-cores) below). One possible usage is to use Product Quantisation which effectively replaces matmuls with table lookups.
 # llama.cpp results
 
 > Both mining cards still severely underutilize their memory bandwidth — i.e. decode is compute-bound, not bandwidth-bound. For a 4.5 GB 9B-Q4 model one would expect ~1500 GB/s / 4.5 GB ≈ 330 tps on CMP170HX and ~170 tps on CMP90HX if decode were bandwidth-bound; the throttled DP4A path is what holds it back.
@@ -195,9 +195,29 @@ cg - cache global (L1 cleared, L2 used)
 | u32_mul_lo | 0.123 | 0.102 | 0.157 | 1.2x | 1.5x |
 | u32_rem | 3.704 | 3.309 | 4.728 | 1.1x | 1.4x |
 | u32_sub | 0.123 | 0.102 | 0.157 | 1.2x | 1.5x |
+# Tensor cores
+
+Dedicated `mma.sync` microbenchmark, single SM × 4 warps, so the per-SM tensor-core issue rate is what is measured. Numbers are ns per `mma.sync` instruction in throughput mode (4 independent chains); latency mode (1 dependent chain) lands within <0.1 ns of these, i.e. **throughput ≈ latency**.
+
+| MMA shape | operands → acc | CMP 170HX (sm_80) | CMP 90HX (sm_86) |
+|---|---|---|---|
+| `m16n8k16` | f16 → f32 | 181.7 | 284.5 |
+| `m16n8k16` | bf16 → f32 | 181.7 | 284.5 |
+| `m16n8k8`  | tf32 → f32 | 181.7 | 284.5 |
+| `m16n8k32` | s8 → s32 (IMMA) | 181.7 | 284.5 |
+| `m16n8k32` | u8 → s32 (IMMA) | 181.7 | 284.5 |
+| `m8n8k4`   | f64 → f64 (DMMA) | 726.3 | 331.1 |
+
+- **Throughput == latency.** Adding independent MMA chains buys no speedup, so the scheduler does not overlap tensor-core ops across warps — consistent with the ~1-warp-per-SM restriction.
+- **One fixed rate for every precision.** f16, bf16, tf32 and int8 all collapse onto the *same* per-card number (182 ns on 170HX, 285 ns on 90HX) regardless of the K dimension or data type. That is the signature of a hard cap on the MMA **issue rate** (a fixed gate between issues), not a per-FLOP throttle — were it per-FLOP, int8 `m16n8k32` (4× the MACs of f16 `m16n8k16`) could not match f16. For reference a healthy Turing 2080S runs a comparable HMMA in ~16 ns, so this is roughly **11× (170HX) / 18× (90HX)** slower.
+- **TF32 is not an escape hatch.** TF32 matmul rides the same throttled MMA path as f16/bf16.
+- **FP64 (DMMA) is the one inversion.** The 170HX (GA100 / A100 die) has real FP64 tensor cores, but they are throttled hard (726 ns); the 90HX (GA102) has only token FP64 hardware yet is actually *faster* here (331 ns) — the only op where the 90HX beats the 170HX. Neither is usable for FP64 compute.
+
+Net: there is no usable tensor-core path on either card. Quantized and FP16 ML have to stay on the scalar pipelines (FP16x2 + integer DP2A), as in the DP2A patch above.
+
 # Roadmap
-1. Tensor cores microbenchmarking
-2. TF32 arithmetics microbenchmarking
+1. ~~Tensor cores microbenchmarking~~ — done: all `mma.sync` precisions throttled to one fixed issue rate, ~11–18× slower; tput == lat (see [Tensor cores](#tensor-cores))
+2. TF32 arithmetics microbenchmarking — TF32 **matmul** done (throttled like f16); scalar `cvt.rna.tf32.f32` throughput still TODO
 3. ~~GGUF re-packing into 2×16 bits from 4×8 bits per 32-bit block~~ — not needed: the PRMT widening keeps the original 4×8 layout
 4. ~~Verify my llama.cpp patching~~ — done: DP2A patch, ~2× decode, bit-exact (see above); upstream issue/PR in progress
 5. Maybe patch triton to enforce compilation without fma and dp4a
